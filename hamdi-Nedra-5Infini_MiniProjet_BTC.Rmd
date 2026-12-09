@@ -1,0 +1,502 @@
+---
+title: "Mini-projet — Calibration et simulation du modèle de Black–Scholes sur données réelles"
+subtitle: "Sous-jacent : bitcoin (options Deribit) — Méthodes numériques avancées"
+author: "Nedra HAMDI, Eya KETATA, Wajd BEN AMEUR, Yassine KAMMOUN, Mariem MNIF — 5INFINI4"
+date: "Année universitaire 2026-2027"
+lang: fr
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center",
+                      fig.width = 6.5, fig.height = 3.6, comment = "")
+set.seed(2026)
+```
+
+```{r fonction_BS}
+# Prix de Black-Scholes d'un call européen (notations du TP4)
+call_BS <- function(tau, K, S, r, sigma) {
+  d1 <- (log(S / K) + (r + sigma^2 / 2) * tau) / (sigma * sqrt(tau))
+  d2 <- d1 - sigma * sqrt(tau)
+  S * pnorm(d1) - exp(-r * tau) * K * pnorm(d2)
+}
+```
+
+
+# Volet 1 : Construction de la base de données
+
+## 1. Choix du sous-jacent
+
+Le sous-jacent du groupe est le **bitcoin (BTC)**. On utilise les options cotées sur **Deribit**, que l'énoncé propose. Ce sont des options de **type européen** : elles ne s'exercent qu'à l'échéance. Le bitcoin ne verse pas de dividende.
+
+## 2. Historique
+
+```{r v1_historique}
+hist <- read.csv("data/btc_daily_20261125.csv")
+hist$date <- as.Date(hist$date)
+#convertir en vraie date
+```
+
+On utilise les cours de clôture quotidiens du bitcoin (contrat BTC-PERPETUAL de Deribit, en USD), du `r format(min(hist$date), "%d/%m/%Y")` au `r format(max(hist$date), "%d/%m/%Y")`, soit `r nrow(hist)` cours et environ **trois ans** d'historique.
+
+```{r v1_fig_hist, fig.height=3, fig.cap="Cours de clôture quotidien du bitcoin (USD)."}
+plot(hist$date, hist$close, type = "l", xlab = "", ylab = "BTC (USD)")
+```
+
+**Commentaire.** Le bitcoin a connu de fortes variations sur la période, entre environ 36 000 et 125 000 dollars. On en mesure la volatilité au volet 2.
+
+## 3. Chaîne d'options
+
+```{r v1_options}
+opt <- read.csv("data/options_btc_20261125.csv")
+opt$echeance <- as.POSIXct(opt$echeance, tz = "UTC")
+opt$date_cotation <- as.POSIXct(opt$date_cotation, tz = "UTC")
+#Convertit le texte en date avec heure. Date ne garderait que le jour.
+S <- opt$indice[1]   
+#Prend la valeur de la colonne indice à la première ligne : le prix du bitcoin au moment de la cotation. Ce S est utilisé ensuite pour convertir les primes en dollars (prix_btc × S), calculer K/S et appliquer la formule de Black–Scholes.
+# prix du bitcoin au moment de la cotation
+```
+
+La chaîne d'options a été téléchargée sur Deribit le **25/11/2026 à 23 h 06 (UTC)**. Elle compte `r nrow(opt)` options : `r sum(opt$type == "C")` calls et `r sum(opt$type == "P")` puts, sur `r length(unique(opt$echeance))` échéances. Pour chaque option, on dispose du prix d'exercice, des prix *last*, *bid* et *ask*, du volume et des positions ouvertes. Les primes Deribit sont exprimées en bitcoin : on les multiplie par le prix du bitcoin, $S$ = `r format(round(S, 2), big.mark = " ")` \$, pour les avoir en dollars.
+
+Les données sont sauvegardées dans le fichier daté `data/options_btc_20261125.csv`, et l'historique dans `data/btc_daily_20261125.csv`. Tout le projet se relance à partir de ces deux fichiers.
+
+**Commentaire.** On dispose de bien plus que les trois maturités demandées. On en retient quatre, de un à sept mois : 25/12/2026, 29/01/2027, 26/03/2027 et 25/06/2027.
+
+## 4. Taux sans risque
+
+```{r v1_taux}
+r <- 0.0434
+```
+
+Les options sont cotées en dollars. On prend donc le taux des bons du Trésor américain à 3 mois : **4,34 %** au 25/11/2026, le jour de cotation des options (série DGS3MO, publication H.15 de la Réserve fédérale).
+
+## 5. Nettoyage
+
+```{r v1_nettoyage}
+calls <- subset(opt, type == "C")
+#On garde les calls c
+calls$ech <- format(calls$echeance, "%d/%m/%Y")
+calls <- subset(calls, ech %in% c("25/12/2026", "29/01/2027", "26/03/2027", "25/06/2027"))
+n0 <- nrow(calls)
+#n0 compte les options retenues.
+calls$tau <- as.numeric(difftime(calls$echeance, calls$date_cotation, units = "days")) / 365
+# options effectivement échangées
+calls <- subset(calls, volume > 0 | open_interest > 0)
+n1 <- nrow(calls)
+# prix milieu (bid + ask) / 2, en dollars
+calls <- subset(calls, bid_btc > 0 & ask_btc > 0)
+calls$prix <- (calls$bid_btc + calls$ask_btc) / 2 * S
+#il faut un prix acheteur (bid) et un prix vendeur (ask). Leur moyenne, en bitcoin, est multipliée par S pour obtenir des dollars.
+n2 <- nrow(calls)
+# bornes de non-arbitrage
+calls <- subset(calls, prix >= pmax(S - calls$K * exp(-r * calls$tau), 0) & prix <= S)
+#On vérifie max(S − K·e^(−rτ), 0) ≤ C ≤ S. pmax calcule le maximum ligne par ligne, alors que max donnerait une seule valeur pour tout le tableau.
+n3 <- nrow(calls)
+calls$moneyness <- calls$K / S
+```
+
+On applique les étapes de l'énoncé aux calls des quatre échéances retenues (`r n0` calls).
+
+* On conserve les options effectivement échangées (volume ou positions ouvertes strictement positifs) : il en reste `r n1`.
+* On retient le **prix milieu** $(\text{bid} + \text{ask})/2$, et on écarte les options sans *bid* ou sans *ask* : il en reste `r n2`.
+* On élimine les cotations qui violent les bornes de non-arbitrage $\max(S - Ke^{-r\tau}, 0) \le C \le S$ : il en reste **`r n3`**.
+
+**Commentaire.** On choisit le prix milieu plutôt que le dernier prix (*last*). Sur Deribit, le dernier prix d'une option peu échangée peut dater de plusieurs heures, voire de plusieurs jours, alors que le prix du bitcoin bouge en continu. Le prix milieu est relevé au même instant que le prix du bitcoin, et il reflète donc le marché au moment de la cotation.
+
+## 6. Description de la base
+
+```{r v1_tableau}
+desc <- do.call(rbind, lapply(split(calls, calls$echeance), function(d) data.frame(
+  ech = d$ech[1], n = nrow(d), Kmin = min(d$K), Kmax = max(d$K),
+  mmin = round(min(d$moneyness), 2), mmax = round(max(d$moneyness), 2))))
+knitr::kable(desc, row.names = FALSE, format.args = list(big.mark = " "),
+             col.names = c("Échéance", "Nombre de calls", "K min", "K max", "K/S min", "K/S max"),
+             caption = "Base de données après nettoyage.")
+```
+
+**Commentaire.** La base compte `r n3` calls répartis sur quatre maturités. Les prix d'exercice couvrent une large plage de *moneyness*, des options dans la monnaie ($K/S < 1$) aux options très hors de la monnaie ($K/S > 2$) : on pourra donc observer l'effet smile sur toute la largeur de la chaîne.
+
+# Volet 2 : Calibration (reprise du TP4)
+
+## 1. Volatilité historique
+
+```{r v2_volhist}
+R <- diff(log(hist$close))
+#log prend le logarithme des cours, puis diff fait la différence entre deux jours consécutifs
+sigma_1m <- sd(tail(R, 30)) * sqrt(365)
+
+sigma_3m <- sd(tail(R, 91)) * sqrt(365)
+sigma_1a <- sd(tail(R, 365)) * sqrt(365)
+#prend les 30 derniers rendements.sd calcule leur écart-type, c'est-à-dire la volatilité quotidienne.sqrt(365) la convertit en volatilité annuelle
+knitr::kable(data.frame(Fenetre = c("1 mois", "3 mois", "1 an"),
+                        Volatilite = round(c(sigma_1m, sigma_3m, sigma_1a), 4)),
+             col.names = c("Fenêtre", "Volatilité annualisée"))
+sigma_hat <- sigma_1a
+```
+
+Le bitcoin cote tous les jours : on annualise avec $\sqrt{365}$, soit $\hat\sigma = \mathrm{sd}(R)\sqrt{365}$.
+
+**Commentaire.** Les trois estimations sont différentes : `r round(100 * sigma_1m, 1)` % sur un mois, `r round(100 * sigma_3m, 1)` % sur trois mois et `r round(100 * sigma_1a, 1)` % sur un an. La volatilité du bitcoin n'est donc pas constante dans le temps. On retient la volatilité sur un an, $\hat\sigma$ = `r round(100 * sigma_hat, 1)` %, pour la suite.
+
+## 2. Prix théoriques
+
+```{r v2_prix, fig.height=3.8, fig.cap="Prix de marché (points) et prix de Black–Scholes avec $\\hat\\sigma$ (traits), par échéance."}
+calls$prix_BS <- call_BS(calls$tau, calls$K, S, r, sigma_hat)
+#calcule les 210 prix de Black–Scholes en une fois, avec la volatilité historique à un an (42,06 %).
+rmse_hat <- sqrt(mean((calls$prix - calls$prix_BS)^2))
+#La seconde calcule l'erreur quadratique moyenne, ici sa racine (RMSE) : écarts, au carré, moyenne, puis racine.
+ech <- unique(calls$ech); couleurs <- c("blue", "orange", "red", "darkgreen")
+plot(NA, xlim = range(calls$K), ylim = c(0, max(calls$prix, calls$prix_BS)),
+     xlab = "Prix d'exercice K", ylab = "Prix du call (USD)")
+for (i in 1:4) {
+  d <- calls[calls$ech == ech[i], ]
+  points(d$K, d$prix, pch = 19, cex = 0.5, col = couleurs[i])
+  lines(d$K, d$prix_BS, col = couleurs[i])
+}
+legend("topright", ech, col = couleurs, lwd = 2, bty = "n", cex = 0.8)
+```
+
+**Commentaire.** L'erreur quadratique moyenne vaut **`r format(round(rmse_hat), big.mark = " ")` \$**. Les prix de Black–Scholes avec $\hat\sigma$ sont **inférieurs** aux prix de marché, surtout pour les maturités longues : le marché utilise une volatilité plus élevée que la volatilité historique sur un an.
+
+## 3. Volatilité implicite
+
+```{r v2_volimp}
+calls$vol_imp <- sapply(1:nrow(calls), function(i)
+  #répète le calcul pour chaque option i et range les 210 résultats dans la colonne vol_imp.
+  {
+  g <- function(sigma) call_BS(calls$tau[i], calls$K[i], S, r, sigma) - calls$prix[i]
+  #g est l'écart entre prix théorique et prix de marché.
+  tryCatch(uniroot(g, lower = 0.001, upper = 5)$root, error = function(e) NA)
+})
+n_na <- sum(is.na(calls$vol_imp))
+```
+
+La volatilité implicite de chaque option est calculée avec `uniroot`.
+
+**Commentaire.** L'équation a une solution pour `r n3 - n_na` options sur `r n3` (`r n_na` sans solution). L'équation $C(\sigma) = C^{\text{marché}}$ n'a pas de solution quand le prix observé est en dehors des bornes de non-arbitrage. En effet, $\sigma \mapsto C$ est croissante et ne prend que des valeurs entre $\max(S - Ke^{-r\tau}, 0)$ et $S$. Un prix inférieur à la valeur intrinsèque, ou supérieur à $S$, ne peut donc pas être atteint. Ces cas ont été éliminés au volet 1, ce qui explique le résultat.
+
+## 4. Effet smile
+
+```{r v2_smile, fig.height=4, fig.cap="Volatilité implicite en fonction de $K/S$, par échéance."}
+plot(NA, xlim = range(calls$moneyness), ylim = range(calls$vol_imp, na.rm = TRUE),
+     xlab = "K/S", ylab = "Volatilité implicite")
+for (i in 1:4) {
+  d <- calls[calls$ech == ech[i], ]
+  lines(d$moneyness, d$vol_imp, type = "b", pch = 19, cex = 0.5, col = couleurs[i])
+}
+abline(v = 1, lty = 2)
+legend("topright", ech, col = couleurs, lwd = 2, bty = "n", cex = 0.8)
+vol_atm <- sapply(ech, function(e) { d <- calls[calls$ech == e, ]; d$vol_imp[which.min(abs(d$moneyness - 1))] })
+```
+
+**Commentaire.**
+
+* **Smile ou skew ?** C'est un **smile asymétrique**. La volatilité implicite est minimale pour des calls un peu hors de la monnaie ($K/S$ entre 1,1 et 1,4 environ). Elle remonte fortement à gauche ($K/S < 1$), comme le *skew* du TP4. Elle remonte aussi à droite ($K/S > 1{,}4$), plus doucement : le marché du bitcoin paie cher à la fois les fortes baisses et les fortes hausses.
+* **Évolution avec la maturité.** Le smile est beaucoup plus prononcé pour l'échéance d'un mois : la volatilité implicite y monte jusqu'à environ 140 % pour les petits prix d'exercice. Il s'aplatit pour les maturités plus longues. La volatilité implicite à la monnaie reste proche de 47-49 %, un peu plus élevée pour l'échéance la plus courte : `r paste(paste0(ech, " : ", round(100 * vol_atm, 1), " %"), collapse = " ; ")`.
+
+**Bonus : surface de volatilité implicite.**
+
+```{r v2_surface, fig.height=4.2, fig.cap="Surface de volatilité implicite en fonction de $K/S$ et de la maturité."}
+grille <- seq(0.6, 1.6, by = 0.05)
+mat <- sapply(ech, function(e) mean(calls$tau[calls$ech == e])) * 12
+Z <- sapply(ech, function(e) { d <- calls[calls$ech == e, ]; approx(d$moneyness, d$vol_imp, xout = grille)$y })
+persp(grille, mat, Z, theta = 35, phi = 22, col = "lightblue", ticktype = "detailed",
+      xlab = "K/S", ylab = "Maturité (mois)", zlab = "Vol. implicite", cex.axis = 0.6, cex.lab = 0.7)
+```
+
+**Commentaire.** La surface confirme les deux observations précédentes : la courbure en $K/S$ (smile) est maximale pour les maturités courtes, et la surface s'aplatit quand la maturité augmente.
+
+## 5. Calibration globale
+
+```{r v2_calib}
+obj <- function(sigma) sum((calls$prix - call_BS(calls$tau, calls$K, S, r, sigma))^2)
+sigma_star <- optimize(obj, interval = c(0.01, 3))$minimum
+rmse_star <- sqrt(obj(sigma_star) / nrow(calls))
+knitr::kable(data.frame(
+  c("Volatilité historique (1 an)", "Volatilité calibrée sigma*", "Volatilité implicite à la monnaie (moyenne des 4 échéances)"),
+  round(c(sigma_hat, sigma_star, mean(vol_atm)), 4)), col.names = c("", "Volatilité"))
+```
+
+On minimise $\sum_i \big(C_i^{\text{marché}} - C(\tau_i, K_i, S, r, \sigma)\big)^2$ avec `optimize`.
+
+**Commentaire.** On obtient $\sigma^\star$ = `r round(100 * sigma_star, 1)` %. Elle est plus élevée que la volatilité historique ($\hat\sigma$ = `r round(100 * sigma_hat, 1)` %) et proche de la volatilité implicite à la monnaie (`r round(100 * mean(vol_atm), 1)` %). L'erreur quadratique moyenne passe de `r format(round(rmse_hat), big.mark = " ")` \$ avec $\hat\sigma$ à `r format(round(rmse_star), big.mark = " ")` \$ avec $\sigma^\star$. La somme des carrés est dominée par les options proches de la monnaie, dont les primes en dollars sont les plus élevées : c'est pour cela que $\sigma^\star$ est proche de la volatilité à la monnaie.
+
+## 6. Conclusion
+
+Le modèle de Black–Scholes à volatilité constante n'est **pas adapté** au bitcoin :
+
+* la volatilité historique change selon la fenêtre d'estimation ;
+* la volatilité implicite dépend du prix d'exercice (smile) et de la maturité ;
+* aucune volatilité unique ne reproduit tous les prix de la chaîne d'options.
+
+# Volet 3 : Validation des hypothèses du modèle (lien avec le TP1)
+
+Dans le modèle de Black–Scholes, les log-rendements quotidiens sont i.i.d. de loi $\mathcal N\big((\mu - \tfrac12\sigma^2)\Delta t, \sigma^2\Delta t\big)$, avec $\Delta t = 1/365$.
+
+## 1. Normalité
+
+```{r v3_norm, fig.width=7, fig.height=3.3, fig.cap="Histogramme des log-rendements avec la densité gaussienne ajustée, et QQ-plot."}
+n <- length(R); m_R <- mean(R); s_R <- sd(R)
+#n est le nombre de rendements (1099), m_R leur moyenne et s_R leur écart-type
+asym <- mean((R - m_R)^3) / mean((R - m_R)^2)^1.5
+#Asymétrie: Déséquilibre entre les deux côtés
+aplat <- mean((R - m_R)^4) / mean((R - m_R)^2)^2
+#Aplatissement: Poids des valeurs extrêmes
+sw <- shapiro.test(R)
+#Le test de Shapiro–Wilk a pour hypothèse H0 : « les données sont gaussiennes ». Ici W = 0,9559 et p < 2·10⁻¹⁶, très inférieur à 5 % : on rejette la normalité.
+par(mfrow = c(1, 2), mar = c(4, 4, 1, 1))
+hist(R, breaks = 60, freq = FALSE, main = "", xlab = "Log-rendement quotidien", col = "grey85")
+curve(dnorm(x, m_R, s_R), add = TRUE, col = "red", lwd = 2)
+qqnorm(R, main = "", pch = 20, cex = 0.5); qqline(R, col = "red", lwd = 2)
+```
+
+Coefficient d'asymétrie : **`r round(asym, 3)`** (0 pour la loi normale). Coefficient d'aplatissement : **`r round(aplat, 2)`** (3 pour la loi normale). Test de Shapiro–Wilk : $W$ = `r round(sw$statistic, 4)`, p-valeur = `r format.pval(sw$p.value, digits = 3)`.
+
+**Commentaire.** Le coefficient d'aplatissement est bien supérieur à 3 : les queues de la distribution sont **plus épaisses** que celles de la loi normale. Le QQ-plot s'écarte de la droite aux deux extrémités, et l'histogramme est plus pointu au centre que la densité gaussienne. Le test de Shapiro–Wilk rejette la normalité (p-valeur quasi nulle). Les log-rendements du bitcoin **ne sont pas gaussiens** : les grands mouvements sont plus fréquents que dans le modèle, comme pour le krach étudié au TP1.
+
+## 2. Indépendance
+
+```{r v3_acf, fig.width=7, fig.height=3.1, fig.cap="Autocorrélogrammes des rendements et des rendements au carré."}
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+acf(R, lag.max = 30, main = "Rendements")
+acf(R^2, lag.max = 30, main = "Rendements au carré")
+lb1 <- Box.test(R, lag = 20, type = "Ljung-Box")
+lb2 <- Box.test(R^2, lag = 20, type = "Ljung-Box")
+```
+
+Test de Ljung–Box (20 retards) : p-valeur = `r format.pval(lb1$p.value, digits = 3)` pour les rendements, et `r format.pval(lb2$p.value, digits = 3)` pour les rendements au carré.
+
+**Commentaire.** Les rendements eux-mêmes sont peu corrélés : on ne rejette pas l'absence d'autocorrélation au seuil de 5 %. Les **rendements au carré**, eux, sont nettement autocorrélés. Une journée de forte variation est souvent suivie d'autres journées de forte variation : la volatilité varie dans le temps (*clusters* de volatilité). Les rendements ne sont donc pas indépendants, contrairement à l'hypothèse du modèle.
+
+## 3. Estimation par maximum de vraisemblance
+
+```{r v3_mv}
+dt <- 1 / 365
+#La durée entre deux observations : un jour, exprimé en années.
+sigma_mv <- sqrt(mean((R - m_R)^2) / dt)
+mu_mv <- m_R / dt + sigma_mv^2 / 2
+```
+
+Les log-rendements sont i.i.d. $\mathcal N(a, b^2)$ avec $a = (\mu - \sigma^2/2)\Delta t$ et $b^2 = \sigma^2\Delta t$. Les estimateurs du maximum de vraisemblance de $a$ et $b^2$ sont la moyenne empirique $\bar R$ et la variance empirique (divisée par $n$). On en déduit
+$$\hat\sigma^2 = \frac{1}{n\,\Delta t}\sum_k (R_k - \bar R)^2, \qquad \hat\mu = \frac{\bar R}{\Delta t} + \frac{\hat\sigma^2}{2}.$$
+
+**Commentaire.** On obtient $\hat\mu$ = **`r round(100 * mu_mv, 1)` %** et $\hat\sigma$ = **`r round(100 * sigma_mv, 1)` %** par an. La volatilité estimée sur trois ans est proche des volatilités du volet 2. La tendance est élevée, mais elle est estimée sur une période courte et reste peu précise.
+
+## 4. Simulation
+
+```{r v3_sim, fig.height=3.8, fig.cap="20 trajectoires simulées du modèle calibré (gris) et trajectoire réelle (rouge)."}
+nb <- 20
+#nombre de trajectoire
+W <- apply(matrix(rnorm(n * nb, 0, sqrt(dt)), n, nb), 2, cumsum)   # mouvement brownien (TP1)
+t <- (1:n) * dt
+#Le temps écoulé, en années.
+S_sim <- rbind(hist$close[1], hist$close[1] * exp((mu_mv - sigma_mv^2 / 2) * t + sigma_mv * W))
+
+matplot(hist$date, S_sim, type = "l", lty = 1, col = "grey60", log = "y",
+        xlab = "", ylab = "BTC (USD, échelle log)")
+lines(hist$date, hist$close, col = "red", lwd = 2)
+```
+
+Le mouvement brownien est simulé comme au TP1, par sommes cumulées d'incréments indépendants de loi $\mathcal N(0, \Delta t)$.
+
+**Commentaire.** La trajectoire réelle reste dans le faisceau des 20 trajectoires simulées : le modèle reproduit l'ordre de grandeur des variations. En revanche, la trajectoire réelle alterne des périodes calmes et des périodes très agitées, que les trajectoires simulées à volatilité constante ne reproduisent pas. Cela confirme les tests des questions 1 et 2.
+
+# Volet 4 : Pricing par Monte Carlo et schémas numériques (lien avec le TP3)
+
+Sous la probabilité risque-neutre, $dS_t = rS_t\,dt + \sigma S_t\,dW_t$ et le prix du call est $e^{-r\tau}\mathbb E\big[(S_T - K)^+\big]$. On prend $\sigma = \sigma^\star$ = `r round(100 * sigma_star, 1)` % et l'échéance du 26/03/2027.
+
+Les schémas du TP3 s'écrivent :
+
+* Euler : $S_{k+1} = S_k + rS_k h + \sigma S_k \Delta W_k$ ;
+* Milstein : $S_{k+1} = S_k + rS_k h + \sigma S_k \Delta W_k + \tfrac12\sigma^2 S_k(\Delta W_k^2 - h)$.
+
+```{r v4_schemas}
+d4 <- calls[calls$ech == "26/03/2027", ]
+#les options de l'échéance du 26/03/2027
+T4 <- d4$tau[1]
+#leur durée restante, en années.
+K4 <- sapply(c(0.8, 1, 1.25), function(m) d4$K[which.min(abs(d4$K / S - m))])
+#les prix d'exercice les plus proches de 0,8 × S, S et 1,25 × S, soit 50 000, 60 000 et 75 000.
+schema <- function(M, n_pas, methode, Z = matrix(rnorm(M * n_pas), M, n_pas)) {
+  h <- T4 / n_pas; X <- rep(S, M)
+  for (k in 1:n_pas) {
+    dW <- sqrt(h) * Z[, k]
+    if (methode == "Euler") X <- X + r * X * h + sigma_star * X * dW
+    else X <- X + r * X * h + sigma_star * X * dW + 0.5 * sigma_star^2 * X * (dW^2 - h)
+  }
+  X
+}
+```
+
+## 1. Estimateur Monte Carlo et intervalle de confiance
+
+```{r v4_prix}
+M <- 20000; n_pas <- 100
+#On simule 20 000 prix à l'échéance avec chaque schéma, en 100 pas
+ST_E <- schema(M, n_pas, "Euler"); ST_M <- schema(M, n_pas, "Milstein")
+res4 <- t(sapply(K4, function(K) {
+  pE <- exp(-r * T4) * pmax(ST_E - K, 0); pM <- exp(-r * T4) * pmax(ST_M - K, 0)
+  c(K, mean(pE), 1.96 * sd(pE) / sqrt(M), mean(pM), 1.96 * sd(pM) / sqrt(M),
+    call_BS(T4, K, S, r, sigma_star), d4$prix[d4$K == K][1])
+}))
+tab4 <- data.frame(K = res4[, 1], Position = c("Dans la monnaie", "À la monnaie", "Hors de la monnaie"),
+  Euler = sprintf("%.0f ± %.0f", res4[, 2], res4[, 3]), Milstein = sprintf("%.0f ± %.0f", res4[, 4], res4[, 5]),
+  BS = round(res4[, 6]), Marche = round(res4[, 7]))
+knitr::kable(tab4, row.names = FALSE, format.args = list(big.mark = " "),
+             col.names = c("K", "", "Euler (IC 95 %)", "Milstein (IC 95 %)", "Black–Scholes exact", "Marché"),
+             caption = paste0("Prix du call (USD) à l'échéance 26/03/2027, M = ", M, " trajectoires, ", n_pas, " pas."))
+```
+
+**Commentaire.** On simule $M$ = `r M` trajectoires avec chaque schéma. On en déduit l'estimateur Monte Carlo du prix, avec un intervalle de confiance à 95 % de demi-largeur $1{,}96\,\hat s/\sqrt M$, pour un call dans la monnaie, un call à la monnaie et un call hors de la monnaie.
+
+## 2. Comparaison au prix exact et au prix de marché
+
+**Commentaire.** Pour les trois prix d'exercice, les intervalles de confiance des deux schémas contiennent le prix exact de Black–Scholes : la méthode de Monte Carlo et les deux schémas sont validés. L'écart avec le prix de **marché** ne vient pas de la méthode numérique, mais du modèle. On utilise une volatilité unique $\sigma^\star$, alors que le marché applique le smile du volet 2. Le call dans la monnaie a une volatilité implicite plus élevée que $\sigma^\star$ : le modèle le sous-évalue. Le call hors de la monnaie est proche du creux du smile : le modèle le surévalue.
+
+## 3. Erreur en fonction de M et de h
+
+```{r v4_erreurs, fig.width=7, fig.height=3.3, fig.cap="Gauche : demi-largeur de l'IC en fonction de M (log-log). Droite : écart au prix exact en fonction du nombre de pas."}
+Katm <- K4[2]; C_exact <- call_BS(T4, Katm, S, r, sigma_star)
+M_grille <- c(1000, 4000, 16000, 64000)
+demi <- sapply(M_grille, function(m) { p <- exp(-r * T4) * pmax(schema(m, 50, "Euler") - Katm, 0); 1.96 * sd(p) / sqrt(m) })
+pente_M <- coef(lm(log(demi) ~ log(M_grille)))[2]
+pas <- c(1, 2, 5, 10, 50)
+biais <- sapply(pas, function(np) { Z <- matrix(rnorm(1e5 * np), 1e5, np)
+  c(mean(exp(-r * T4) * pmax(schema(1e5, np, "Euler", Z) - Katm, 0)) - C_exact,
+    mean(exp(-r * T4) * pmax(schema(1e5, np, "Milstein", Z) - Katm, 0)) - C_exact) })
+par(mfrow = c(1, 2), mar = c(4, 4, 1, 1))
+plot(M_grille, demi, log = "xy", type = "b", pch = 19, xlab = "M", ylab = "Demi-largeur IC (USD)")
+plot(pas, biais[1, ], type = "b", pch = 19, col = "blue", log = "x", ylim = range(biais),
+     xlab = "Nombre de pas", ylab = "Prix MC - prix exact (USD)")
+lines(pas, biais[2, ], type = "b", pch = 17, col = "red"); abline(h = 0, lty = 2)
+legend("bottomright", c("Euler", "Milstein"), col = c("blue", "red"), pch = c(19, 17), bty = "n")
+```
+
+**Commentaire.** En échelle log-log, la demi-largeur de l'intervalle de confiance décroît avec une pente de `r round(pente_M, 3)`, proche de $-1/2$ : l'erreur Monte Carlo décroît en $1/\sqrt M$. Pour diviser l'erreur par 2, il faut 4 fois plus de trajectoires. Pour l'effet du pas $h$, les écarts entre le prix Monte Carlo et le prix exact restent du même ordre que l'erreur Monte Carlo (environ $\pm$ `r round(1.96 * sd(exp(-r * T4) * pmax(schema(1e5, 50, "Euler") - Katm, 0)) / sqrt(1e5))` \$ avec $10^5$ trajectoires), quel que soit le nombre de pas. Le biais de discrétisation est donc faible devant l'erreur Monte Carlo, même avec peu de pas : pour un call européen, qui ne dépend que de $S_T$, l'erreur faible des deux schémas est d'ordre $h$ et reste petite. C'est l'erreur Monte Carlo, en $1/\sqrt M$, qui limite la précision.
+
+## 4. Erreur forte
+
+```{r v4_fort, fig.height=3.5, fig.cap="Erreur forte $\\hat\\varepsilon(h) = \\mathbb E|S_T - S_T^h|$ en fonction de $h$ (log-log)."}
+M_f <- 5000; n_fin <- 2^10
+Z_fin <- matrix(rnorm(M_f * n_fin), M_f, n_fin)
+W_T <- rowSums(Z_fin) * sqrt(T4 / n_fin)
+S_exact <- S * exp((r - sigma_star^2 / 2) * T4 + sigma_star * W_T)
+n_list <- 2^(2:8)
+err <- sapply(n_list, function(np) {
+  Z <- sapply(1:np, function(j) rowSums(Z_fin[, ((j - 1) * n_fin / np + 1):(j * n_fin / np), drop = FALSE])) / sqrt(n_fin / np)
+  c(mean(abs(schema(M_f, np, "Euler", Z) - S_exact)), mean(abs(schema(M_f, np, "Milstein", Z) - S_exact))) })
+h <- T4 / n_list
+pE <- coef(lm(log(err[1, ]) ~ log(h)))[2]; pM <- coef(lm(log(err[2, ]) ~ log(h)))[2]
+plot(log(h), log(err[1, ]), type = "b", pch = 19, col = "blue", ylim = range(log(err)), xlab = "log h", ylab = "log erreur forte")
+lines(log(h), log(err[2, ]), type = "b", pch = 17, col = "red")
+legend("topleft", c("Euler", "Milstein"), col = c("blue", "red"), pch = c(19, 17), bty = "n")
+```
+
+Comme au TP3, la solution exacte $S_T = S_0\exp\big((r - \sigma^2/2)T + \sigma W_T\big)$ est calculée avec le même mouvement brownien que les schémas.
+
+**Commentaire.** Les pentes estimées sont **`r round(pE, 2)`** pour Euler et **`r round(pM, 2)`** pour Milstein. On retrouve les ordres de convergence forte du cours : $1/2$ pour Euler et $1$ pour Milstein. Avec la volatilité élevée du bitcoin, le schéma de Milstein est nettement plus précis à pas égal.
+
+## 5. Bonus : variables antithétiques
+
+```{r v4_anti}
+M_a <- 10000
+Z <- matrix(rnorm(M_a * 50), M_a, 50)
+p1 <- exp(-r * T4) * pmax(schema(M_a, 50, "Euler", Z) - Katm, 0)
+p2 <- exp(-r * T4) * pmax(schema(M_a, 50, "Euler", -Z) - Katm, 0)
+pa <- (p1 + p2) / 2
+ps <- exp(-r * T4) * pmax(schema(2 * M_a, 50, "Euler") - Katm, 0)
+l_std <- 2 * 1.96 * sd(ps) / sqrt(2 * M_a); l_ant <- 2 * 1.96 * sd(pa) / sqrt(M_a)
+```
+
+On compare, à nombre de trajectoires égal (`r 2 * M_a`), l'estimateur standard et l'estimateur antithétique, qui utilise `r M_a` paires $(Z, -Z)$.
+
+**Commentaire.** La largeur de l'intervalle de confiance passe de `r round(l_std)` \$ à `r round(l_ant)` \$ : c'est un gain de **`r round(100 * (1 - l_ant / l_std))` %**.
+
+# Volet 5 : Compagnie d'assurance et placement risqué (lien avec le TP2)
+
+On reprend le modèle de Cramér–Lundberg $X_t = u + ct - \sum_{i=1}^{N_t} Y_i$, avec les valeurs de l'énoncé : $\lambda = 10$ sinistres par an, $Y_i$ exponentielles de moyenne $m = 1$, $c = (1+\theta)\lambda m$ avec $\theta = 0{,}2$, et un horizon $T = 10$ ans.
+
+```{r v5_param}
+lambda <- 10; m <- 1; theta <- 0.2; Tmax <- 10; c_prime <- (1 + theta) * lambda * m
+u_grille <- c(0, 1, 2, 5, 10, 15, 20, 30)
+M5 <- 5000
+```
+
+## 1. Sans placement
+
+```{r v5_sans}
+ruine_CL <- function(u) {
+  ruine <- logical(M5)
+  for (j in 1:M5) {
+    t <- 0; S_sin <- 0
+    repeat {
+      t <- t + rexp(1, lambda)
+      if (t > Tmax) break
+      S_sin <- S_sin + rexp(1, 1 / m)
+      if (u + c_prime * t - S_sin < 0) { ruine[j] <- TRUE; break }
+    }
+  }
+  mean(ruine)
+}
+psi_MC <- sapply(u_grille, ruine_CL)
+psi_inf <- exp(-theta * u_grille / ((1 + theta) * m)) / (1 + theta)
+knitr::kable(data.frame(u_grille, round(psi_MC, 4), round(psi_inf, 4)), row.names = FALSE,
+             col.names = c("u", "psi(u, T) Monte Carlo", "psi(u) horizon infini (exact)"))
+```
+
+En horizon infini, pour des sinistres exponentiels, la probabilité de ruine est connue explicitement : $\psi(u) = \frac{1}{1+\theta}\exp\big(-\frac{\theta u}{(1+\theta)m}\big)$.
+
+**Commentaire.** La probabilité de ruine diminue rapidement quand la réserve initiale $u$ augmente. On a toujours $\psi(u, T) \le \psi(u)$, car une ruine avant $T$ est une ruine en horizon infini. Les deux valeurs sont proches pour $u$ petit, où la ruine arrive tôt. L'écart grandit avec $u$, car une partie des ruines a lieu après 10 ans.
+
+## 2. Placement dans le bitcoin
+
+La compagnie place sa réserve dans le bitcoin. Entre deux sinistres, $dR_t = c\,dt + R_t(\mu\,dt + \sigma\,dW_t)$, avec $\mu = \hat\mu$ et $\sigma = \hat\sigma$ estimés au volet 3. On simule $R$ avec le schéma d'Euler du TP3, de pas $h = 0{,}01$. À chaque pas, le nombre de sinistres suit une loi de Poisson $\mathcal P(\lambda h)$ et on retire leur montant de la réserve.
+
+```{r v5_euler}
+ruine_Euler <- function(u, mu, sigma, h = 0.01) {
+  R5 <- rep(u, M5); ruine <- rep(FALSE, M5)
+  for (k in 1:round(Tmax / h)) {
+    N <- rpois(M5, lambda * h)
+    Y <- rep(0, M5)
+    Y[N > 0] <- rgamma(sum(N > 0), shape = N[N > 0], rate = 1 / m)   # somme de N sinistres exponentiels
+    R5 <- R5 + c_prime * h + R5 * (mu * h + sigma * sqrt(h) * rnorm(M5)) - Y
+    ruine <- ruine | R5 < 0
+    R5[ruine] <- 0
+  }
+  mean(ruine)
+}
+psi_btc <- sapply(u_grille, ruine_Euler, mu = mu_mv, sigma = sigma_mv)
+knitr::kable(data.frame(u_grille, round(psi_btc, 4)), row.names = FALSE,
+             col.names = c("u", "psi(u, T) avec placement dans le bitcoin"))
+```
+
+**Commentaire.** Avec le placement dans le bitcoin, la probabilité de ruine diminue toujours avec $u$, mais beaucoup moins vite que sans placement. Pour $u$ = 30, elle vaut `r round(psi_btc[u_grille == 30], 4)`, contre `r round(psi_MC[u_grille == 30], 4)` sans placement.
+
+## 3. Comparaison des trois stratégies
+
+```{r v5_comparaison, fig.height=3.8, fig.cap="Probabilité de ruine à 10 ans en fonction de $u$ (échelle log)."}
+psi_sr <- sapply(u_grille, ruine_Euler, mu = r, sigma = 0)
+tab5 <- data.frame(u_grille, round(psi_MC, 4), round(psi_sr, 4), round(psi_btc, 4))
+knitr::kable(tab5, row.names = FALSE, col.names = c("u", "Pas de placement", "Placement sans risque", "Placement dans le bitcoin"))
+pos <- function(x) ifelse(x > 0, x, NA)
+matplot(u_grille, cbind(pos(psi_MC), pos(psi_sr), pos(psi_btc)), type = "b", pch = 19, lty = 1, log = "y",
+        col = c("black", "darkgreen", "orange"), xlab = "Réserve initiale u", ylab = "psi(u, T)")
+legend("bottomleft", c("Pas de placement", "Sans risque", "Bitcoin"), col = c("black", "darkgreen", "orange"),
+       pch = 19, bty = "n")
+```
+
+**Commentaire. Le placement risqué ne réduit pas toujours la probabilité de ruine.**
+
+* Le **placement sans risque** ($\mu = r$, $\sigma = 0$) réduit la probabilité de ruine pour toutes les valeurs de $u$ : la réserve rapporte des intérêts sans ajouter de risque.
+* Le **placement dans le bitcoin** la réduit pour les petites réserves ($u \le 10$), grâce à son rendement élevé. Pour les grandes réserves ($u \ge 15$), il l'**augmente** par rapport à l'absence de placement. Le risque de l'actif est proportionnel à la réserve placée, alors que le risque des sinistres ne dépend pas de $u$ : plus la réserve est grande, plus c'est le risque de l'actif qui domine.
+
+C'est le résultat de l'article de Frolova, Kabanov et Pergamenshchikov (2002) cité dans l'énoncé : avec un placement risqué, la probabilité de ruine ne décroît plus exponentiellement en $u$, mais seulement comme une puissance de $u$, d'où le titre *« In the insurance business risky investments are dangerous »*.
+
+Des outils d'IA générative ont servi d'assistance à la rédaction ; l'ensemble du travail a été vérifié par le groupe.
+
+**Sources des données.** Deribit, API publique (options BTC et cours BTC-PERPETUAL), téléchargées le 25/11/2026 à 23 h 06 UTC. Taux des bons du Trésor américain à 3 mois au 25/11/2026 : série DGS3MO, publication H.15 de la Réserve fédérale.
